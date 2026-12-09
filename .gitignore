@@ -1,0 +1,7 @@
+# Données générées et journaux : régénérables, trop lourds pour git
+data/
+logs/
+__pycache__/
+*.pyc
+# Support de cours (non redistribué)
+*.pptx

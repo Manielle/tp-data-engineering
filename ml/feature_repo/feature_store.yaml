@@ -1,0 +1,10 @@
+# Feature store Feast du fil rouge ShopFlow (churn)
+project: shopflow
+provider: local
+registry: /opt/data/fe/feast/registry.db         # catalogue des définitions (feast apply)
+online_store:
+  type: sqlite                                    # en production : Redis, PostgreSQL, DynamoDB...
+  path: /opt/data/fe/feast/online_store.db
+offline_store:
+  type: file                                      # en production : entrepôt (BigQuery, Snowflake, Spark...)
+entity_key_serialization_version: 3

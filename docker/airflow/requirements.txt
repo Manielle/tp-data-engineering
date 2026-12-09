@@ -1,0 +1,8 @@
+apache-airflow-providers-apache-spark>=6.0.1
+statsd
+datadog
+prometheus-client
+requests
+pandas
+pyarrow
+faker

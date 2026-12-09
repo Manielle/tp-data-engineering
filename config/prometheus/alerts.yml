@@ -1,0 +1,97 @@
+# Règles d'alerte Prometheus — état visible sur http://localhost:9090/alerts
+groups:
+  - name: shopflow-pipeline
+    rules:
+      - alert: AirflowTaskFailed
+        expr: increase(airflow_ti_failures[10m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Au moins une tâche Airflow a échoué dans les 10 dernières minutes"
+
+      - alert: ShopflowRunFailed
+        expr: shopflow_run_success == 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Le dernier run du pipeline ShopFlow a échoué"
+
+      - alert: ShopflowDataStale
+        # Fraîcheur : aucun run réussi du job Spark depuis plus de 26 h (run quotidien + marge)
+        expr: time() - max(shopflow_spark_last_success_timestamp_seconds) > 26 * 3600
+        labels:
+          severity: warning
+        annotations:
+          summary: "Données gold non rafraîchies depuis plus de 26 h"
+
+      - alert: ShopflowQualityDegraded
+        expr: min by (dataset, check) (shopflow_quality_ratio_ok) < 0.95
+        labels:
+          severity: warning
+        annotations:
+          summary: "Contrôle qualité {{ $labels.dataset }} / {{ $labels.check }} sous 95 %"
+
+  - name: spark-resources
+    rules:
+      - alert: SparkAppsWaiting
+        # Une application attend des cœurs : contention sur le cluster
+        expr: max({__name__=~"metrics_.*master_waitingApps.*"}) > 0
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Une application Spark attend des ressources (cluster saturé)"
+
+      - alert: SparkWorkerNoFreeCores
+        expr: max({__name__=~"metrics_.*worker_coresFree.*"}) == 0
+        for: 2m
+        labels:
+          severity: info
+        annotations:
+          summary: "Le worker Spark n'a plus aucun cœur libre depuis 2 minutes"
+
+      - alert: SparkExecutorHighGC
+        # Plus de 10 % du temps passé en garbage collection : mémoire executor sous pression
+        expr: sum by (application_name, executor_id) (rate(metrics_executor_totalGCTime_seconds_total[1m])) > 0.10
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "GC élevé sur l'executor {{ $labels.executor_id }} ({{ $labels.application_name }})"
+
+  - name: plateforme
+    rules:
+      - alert: TargetDown
+        # On ignore le driver Spark, qui n'existe que pendant un job
+        expr: up{job!~"spark-driver|spark-executors|cadvisor|mlflow|churn-api"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Cible {{ $labels.job }} ({{ $labels.instance }}) injoignable"
+
+  - name: ml-serving
+    rules:
+      - alert: ChurnApiLatencyHigh
+        expr: histogram_quantile(0.95, sum by (le) (rate(churn_prediction_latency_seconds_bucket[5m]))) > 0.5
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "API churn : latence p95 > 500 ms"
+
+      - alert: ChurnScoreDrift
+        # Score moyen servi très différent du taux de churn d'entraînement (~0,3) : dérive possible
+        expr: (sum(rate(churn_score_sum[15m])) / sum(rate(churn_score_count[15m]))) > 0.6
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Score moyen de churn servi anormalement élevé (dérive des données ?)"
+
+      - alert: ChurnMissingFeatures
+        expr: increase(churn_missing_features_total[10m]) > 50
+        labels:
+          severity: warning
+        annotations:
+          summary: "Features manquantes dans l'online store Feast (materialize oublié ?)"

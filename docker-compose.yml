@@ -1,0 +1,268 @@
+# =============================================================================
+#  DE-LAB — Environnement de TP « Data Engineering » (3 jours)
+#  Airflow 3 + Spark (standalone) + PostgreSQL + Prometheus + Grafana
+#
+#  Lancement :   docker compose up -d --build
+#  Arrêt :       docker compose down          (ajouter -v pour tout remettre à zéro)
+#
+#  UI :  Airflow        http://localhost:8080
+#        Spark Master   http://localhost:8088      Spark Worker http://localhost:8089
+#        Spark driver   http://localhost:4040 (pendant qu'un job tourne)
+#        Spark History  http://localhost:18080 (jobs terminés)
+#        Prometheus     http://localhost:9090      Pushgateway  http://localhost:9091
+#        Grafana        http://localhost:3000 (admin / admin)
+#        API mock       http://localhost:8000/health
+# =============================================================================
+name: de-lab
+
+x-airflow-env: &airflow-env
+  AIRFLOW__CORE__EXECUTOR: LocalExecutor
+  AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres:5432/airflow
+  AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+  # Pas d'écran de login en salle de cours (NE JAMAIS faire ça en production)
+  AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS: "true"
+  # --- Gestion des ressources côté Airflow ---
+  AIRFLOW__CORE__PARALLELISM: "8"                 # tâches simultanées max (toute l'instance)
+  AIRFLOW__CORE__MAX_ACTIVE_TASKS_PER_DAG: "4"    # tâches simultanées max par DAG
+  AIRFLOW__CORE__MAX_ACTIVE_RUNS_PER_DAG: "1"
+  # --- Métriques Airflow -> StatsD -> Prometheus ---
+  AIRFLOW__METRICS__STATSD_ON: "true"
+  AIRFLOW__METRICS__STATSD_HOST: statsd-exporter
+  AIRFLOW__METRICS__STATSD_PORT: "9125"
+  AIRFLOW__METRICS__STATSD_PREFIX: airflow
+  # Airflow >= 3.2 : les métriques portent leurs dimensions (dag_id, task_id, pool_name...)
+  # en TAGS. Le StatsD classique n'a pas de tags -> on émet au format DogStatsD,
+  # que statsd-exporter convertit nativement en labels Prometheus.
+  AIRFLOW__METRICS__STATSD_DATADOG_ENABLED: "true"
+  # --- Connexions & variables (jamais de secret en dur dans un DAG) ---
+  AIRFLOW_CONN_SPARK_DEFAULT: spark://spark-master:7077
+  AIRFLOW_CONN_SOURCE_DB: '{"conn_type": "postgres", "host": "postgres", "port": 5432, "login": "shop", "password": "shop", "schema": "shop"}'
+  AIRFLOW_CONN_DWH: '{"conn_type": "postgres", "host": "postgres", "port": 5432, "login": "dwh", "password": "dwh", "schema": "dwh"}'
+  AIRFLOW_VAR_API_BASE_URL: http://mock-api:8000
+  AIRFLOW_VAR_API_CLIENT_ID: shopflow
+  AIRFLOW_VAR_API_CLIENT_SECRET: s3cr3t-en-variable
+  AIRFLOW_VAR_PSEUDO_SALT: sel-a-changer-en-cours
+  # --- Pour lancer les scripts du Jour 1 hors Airflow (docker compose exec airflow python ...) ---
+  SOURCE_DB_URL: postgresql+psycopg2://shop:shop@postgres:5432/shop
+  DWH_DB_URL: postgresql+psycopg2://dwh:dwh@postgres:5432/dwh
+  API_BASE_URL: http://mock-api:8000
+  PUSHGATEWAY_URL: pushgateway:9091
+  DATA_DIR: /opt/data
+  PYSPARK_PYTHON: python3
+  ORDERS_ROWS: ${ORDERS_ROWS:-3000000}
+  # Les profils de ressources Spark s'adaptent à la capacité du worker (cf. spark_conf.py)
+  SPARK_WORKER_CORES: ${SPARK_WORKER_CORES:-4}
+  SPARK_WORKER_MEMORY: ${SPARK_WORKER_MEMORY:-3g}
+
+services:
+  # ---------------------------------------------------------------- Stockage
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      - ./config/postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    ports: ["${PG_PORT:-5432}:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      retries: 20
+
+  # ---------------------------------------------------------------- Source API (mock OAuth2 + pagination + 429)
+  mock-api:
+    image: python:3.12-slim
+    command: ["python", "-u", "/app/server.py"]
+    volumes:
+      - ./docker/mock-api:/app:ro
+    ports: ["${MOCK_API_PORT:-8000}:8000"]
+
+  # ---------------------------------------------------------------- Spark standalone
+  spark-master:
+    build:
+      context: ./docker/spark
+      args:
+        PYSPARK_VERSION: ${PYSPARK_VERSION}
+    image: de-lab/spark:${PYSPARK_VERSION}
+    pull_policy: build
+    command: ["master"]
+    hostname: spark-master
+    environment:
+      SPARK_MASTER_OPTS: "-Dspark.metrics.conf=/opt/spark-conf/metrics.properties"
+      SPARK_DAEMON_MEMORY: 512m
+    volumes:
+      - ./config/spark:/opt/spark-conf:ro
+    ports: ["${SPARK_MASTER_UI_PORT:-8088}:8080"]
+
+  spark-worker:
+    image: de-lab/spark:${PYSPARK_VERSION}
+    pull_policy: never
+    command: ["worker"]
+    hostname: spark-worker
+    depends_on: [spark-master]
+    environment:
+      SPARK_MASTER_URL: spark://spark-master:7077
+      SPARK_WORKER_CORES: ${SPARK_WORKER_CORES:-4}
+      SPARK_WORKER_MEMORY: ${SPARK_WORKER_MEMORY:-3g}
+      SPARK_WORKER_OPTS: "-Dspark.metrics.conf=/opt/spark-conf/metrics.properties"
+      SPARK_DAEMON_MEMORY: 512m
+      PYSPARK_PYTHON: python3
+    volumes:
+      - ./config/spark:/opt/spark-conf:ro
+      - ./data:/opt/data
+      - ./jobs:/opt/jobs:ro
+    ports: ["${SPARK_WORKER_UI_PORT:-8089}:8081"]
+    # Plafond « physique » du conteneur : visible dans cAdvisor / Grafana
+    mem_limit: ${SPARK_WORKER_MEM_LIMIT:-4g}
+
+  # Spark History Server : consulter le Spark UI des jobs déjà terminés (TP 4)
+  spark-history:
+    image: de-lab/spark:${PYSPARK_VERSION}
+    pull_policy: never
+    command: ["history"]
+    depends_on: [spark-master]
+    environment:
+      SPARK_DAEMON_MEMORY: 512m
+    volumes:
+      - ./data:/opt/data
+    ports: ["${SPARK_HISTORY_PORT:-18080}:18080"]
+
+  # ---------------------------------------------------------------- Airflow (standalone = api-server + scheduler + dag-processor + triggerer)
+  airflow:
+    build:
+      context: ./docker/airflow
+      args:
+        AIRFLOW_VERSION: ${AIRFLOW_VERSION}
+        PYSPARK_VERSION: ${PYSPARK_VERSION}
+    image: de-lab/airflow:${AIRFLOW_VERSION}
+    pull_policy: build
+    hostname: airflow
+    depends_on:
+      postgres:
+        condition: service_healthy
+      spark-master:
+        condition: service_started
+    environment: *airflow-env
+    command:
+      - bash
+      - -c
+      - |
+        mkdir -p /opt/data/spark-events &&
+        airflow db migrate &&
+        airflow pools set spark_pool 1 "Limite le nombre de jobs Spark simultanes" &&
+        exec airflow standalone
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./jobs:/opt/jobs:ro
+      - ./data:/opt/data
+      - ./logs:/opt/airflow/logs
+      - ./scripts:/opt/scripts:ro     # recette : python /opt/scripts/smoke_test.py
+    ports:
+      - "${AIRFLOW_PORT:-8080}:8080"   # UI Airflow
+      - "${SPARK_UI_PORT:-4040}:4040"   # UI du driver Spark (1er job)
+      - "${SPARK_UI_PORT_2:-4041}:4041"   # UI du driver Spark (2e job simultané)
+
+  # ---------------------------------------------------------------- Observabilité
+  statsd-exporter:
+    image: prom/statsd-exporter:v0.28.0
+    command:
+      - --statsd.mapping-config=/etc/statsd/mapping.yml
+      - --statsd.listen-udp=:9125
+      - --web.listen-address=:9102
+    volumes:
+      - ./config/statsd/mapping.yml:/etc/statsd/mapping.yml:ro
+    ports: ["${STATSD_EXPORTER_PORT:-9102}:9102"]
+
+  pushgateway:
+    image: prom/pushgateway:v1.11.0
+    ports: ["${PUSHGATEWAY_PORT:-9091}:9091"]
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=7d
+      - --web.enable-lifecycle          # rechargement : curl -X POST localhost:9090/-/reload
+    volumes:
+      - ./config/prometheus:/etc/prometheus:ro
+      - prom-data:/prometheus
+    ports: ["${PROMETHEUS_PORT:-9090}:9090"]
+
+  grafana:
+    image: grafana/grafana:12.0.0
+    depends_on: [prometheus]
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_SECURITY_DISABLE_INITIAL_ADMIN_CHANGE_PASSWORD: "true"   # pas de changement forcé au 1er login (lab)
+      GF_USERS_DEFAULT_THEME: light
+    volumes:
+      - ./config/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./config/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports: ["${GRAFANA_PORT:-3000}:3000"]
+
+  # Optionnel : métriques CPU / RAM par conteneur
+  #   docker compose --profile containers up -d
+  # (fonctionne pleinement sous Linux ; partiellement sous Docker Desktop Mac/Windows)
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    profiles: ["containers"]
+    privileged: true
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+    ports: ["${CADVISOR_PORT:-8090}:8080"]
+
+  # ---------------------------------------------------------------- pgAdmin : explorer les bases (facultatif)
+  # Activé en mode standard par COMPOSE_PROFILES=pgadmin (.env) ; absent du mode allégé.
+  # http://localhost:5480 : pas de login, serveurs dwh / shop / mlflow déjà déclarés (mots de passe fournis).
+  pgadmin:
+    image: dpage/pgadmin4:9.17
+    profiles: ["pgadmin"]
+    mem_limit: 384m
+    depends_on: [postgres]
+    environment:
+      PGADMIN_DEFAULT_EMAIL: lab@de-lab.fr          # obligatoire même sans écran de connexion
+      PGADMIN_DEFAULT_PASSWORD: lab
+      PGADMIN_CONFIG_SERVER_MODE: "False"           # mode « bureau » : pas d'écran de connexion (lab uniquement)
+      PGADMIN_CONFIG_MASTER_PASSWORD_REQUIRED: "False"
+      PGADMIN_REPLACE_SERVERS_ON_STARTUP: "True"    # la liste des serveurs suit toujours servers.json
+      PGADMIN_DISABLE_POSTFIX: "1"
+    configs:
+      - source: pgadmin-servers
+        target: /pgadmin4/servers.json
+        mode: 0444
+      - source: pgadmin-pgpass
+        target: /config/pgpass
+        uid: "5050"
+        gid: "5050"
+        mode: 0400
+    ports: ["${PGADMIN_PORT:-5480}:80"]
+
+volumes:
+  pg-data:
+  prom-data:
+  grafana-data:
+
+# Fichiers de pgAdmin écrits ici (pas de fichier à monter : pas de souci de droits sous Windows).
+# Ce sont les comptes de LABORATOIRE de config/postgres/init.sql (et de ml/scripts/init_mlflow.py).
+configs:
+  pgadmin-servers:
+    content: |
+      {"Servers": {
+        "1": {"Name": "dwh : entrepôt (gold, étoile)", "Group": "DE-LAB", "Host": "postgres", "Port": 5432,
+              "MaintenanceDB": "dwh", "Username": "dwh", "PassFile": "/config/pgpass", "SSLMode": "disable"},
+        "2": {"Name": "shop : source (catalogue)", "Group": "DE-LAB", "Host": "postgres", "Port": 5432,
+              "MaintenanceDB": "shop", "Username": "shop", "PassFile": "/config/pgpass", "SSLMode": "disable"},
+        "3": {"Name": "mlflow : métadonnées (module 2)", "Group": "DE-LAB", "Host": "postgres", "Port": 5432,
+              "MaintenanceDB": "mlflow", "Username": "mlflow", "PassFile": "/config/pgpass", "SSLMode": "disable"}
+      }}
+  pgadmin-pgpass:
+    content: |
+      postgres:5432:*:dwh:dwh
+      postgres:5432:*:shop:shop
+      postgres:5432:*:mlflow:mlflow

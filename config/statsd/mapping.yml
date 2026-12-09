@@ -1,0 +1,43 @@
+# Airflow 3.2+ émet ses métriques avec des TAGS (format DogStatsD, cf. docker-compose.yml :
+# AIRFLOW__METRICS__STATSD_DATADOG_ENABLED). statsd-exporter convertit ces tags en labels :
+#
+#   airflow.ti.finish  #dag_id:x,task_id:y,state:success
+#   -> airflow_ti_finish{dag_id="x", task_id="y", state="success"}
+#
+# Les anciens noms « à points » (ti.finish.<dag>.<task>.<state>...) sont classés
+# « legacy » par Airflow : s'ils sont encore émis, on les supprime ici pour éviter
+# les doublons et l'explosion du nombre de séries (cardinalité).
+# Les timers StatsD (ms) sont convertis en secondes par statsd-exporter.
+mappings:
+  # ---------------------------------------------------------------- suppression des noms legacy
+  - match: "airflow.ti.start.*.*"
+    name: "dropped"
+    action: drop
+  - match: "airflow.ti.finish.*.*.*"
+    name: "dropped"
+    action: drop
+  - match: "airflow.dag.*.*.duration"
+    name: "dropped"
+    action: drop
+  - match: "airflow.dagrun.duration.*.*"
+    name: "dropped"
+    action: drop
+  - match: "airflow.dagrun.schedule_delay.*"
+    name: "dropped"
+    action: drop
+  - match: "airflow.pool.*.*"
+    name: "dropped"
+    action: drop
+  - match: "airflow.executor.*.*"
+    name: "dropped"
+    action: drop
+  - match: "airflow.dag_processing.last_duration.*"
+    name: "dropped"
+    action: drop
+  - match: 'airflow\.operator_(failures|successes)_.+'
+    match_type: regex
+    name: "dropped"
+    action: drop
+  # Tout le reste (airflow.ti.finish, airflow.task.duration, airflow.pool.open_slots,
+  # airflow.executor.running_tasks, airflow.scheduler_heartbeat...) est converti
+  # automatiquement : points -> underscores, tags -> labels.

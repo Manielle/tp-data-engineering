@@ -1,0 +1,22 @@
+# Image unique pour JupyterLab, le serveur MLflow et l'API de prédiction :
+# mêmes versions partout -> un modèle sérialisé dans un notebook se recharge à l'identique en production.
+mlflow==3.17.0
+feast==0.68.0
+scikit-learn>=1.6,<2
+pandas>=2.2,<3
+pyarrow
+shap
+lime==0.2.0.1
+matplotlib
+statsmodels
+jupyterlab>=4.4
+fastapi
+uvicorn[standard]
+prometheus-client
+psycopg2-binary
+boto3
+requests
+# Traces OpenTelemetry de l'API (exportées en OTLP/HTTP vers Jaeger)
+opentelemetry-sdk
+opentelemetry-exporter-otlp-proto-http
+opentelemetry-instrumentation-fastapi

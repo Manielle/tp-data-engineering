@@ -1,0 +1,9 @@
+apiVersion: 1
+providers:
+  - name: de-lab
+    folder: DE-LAB
+    type: file
+    disableDeletion: false
+    allowUiUpdates: true          # les étudiants peuvent modifier (puis exporter en JSON)
+    options:
+      path: /var/lib/grafana/dashboards

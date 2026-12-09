@@ -1,0 +1,48 @@
+apiVersion: 1
+groups:
+    - orgId: 1
+      name: finops
+      folder: ""
+      interval: 1m
+      rules:
+        - uid: shopflow-finops-budget
+          title: 'ShopFlow : coût du pipeline au-dessus du budget'
+          condition: C
+          data:
+            - refId: A
+              relativeTimeRange:
+                from: 600
+                to: 0
+              datasourceUid: prometheus
+              model:
+                expr: max(shopflow_spark_core_seconds{profile="equilibre"})
+                instant: true
+                intervalMs: 1000
+                maxDataPoints: 43200
+                refId: A
+            - refId: C
+              datasourceUid: __expr__
+              model:
+                conditions:
+                    - evaluator:
+                        params:
+                            - 250
+                        type: gt
+                expression: A
+                intervalMs: 1000
+                maxDataPoints: 43200
+                refId: C
+                type: threshold
+          noDataState: OK
+          execErrState: Error
+          for: 5m
+          annotations:
+            description: 'Coût = cœurs réservés x durée du job Spark (profil equilibre). Causes probables : volume en hausse, profil modifié, data skew, retries. Voir le tableau de bord ShopFlow – FinOps.'
+            runbook_url: projet_brief_c/README.md
+            summary: Le dernier run de production a coûté plus de 250 cœurs-secondes
+          labels:
+            severity: warning
+            team: finops
+          isPaused: false
+          notification_settings:
+            receiver: DSI FinOps (fictif)

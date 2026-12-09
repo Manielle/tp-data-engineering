@@ -1,0 +1,111 @@
+# =============================================================================
+#  Extension ML de DE-LAB : module « Feature engineering & explicabilité »
+#
+#  Lancement (module 2 seul, sans Spark ni Airflow : ~4 Go de RAM) :
+#    docker compose -f docker-compose.yml -f docker-compose.ml.yml up -d --build \
+#        postgres seaweedfs mlflow jupyter churn-api jaeger prometheus grafana
+#
+#  UI :  JupyterLab      http://localhost:8888
+#        MLflow          http://localhost:5050   (5000 est souvent pris par AirPlay sous macOS)
+#        API churn       http://localhost:8001/docs
+#        SeaweedFS       http://localhost:9333   (état du stockage objet)
+#        Grafana         http://localhost:3000   (tableau de bord « ML – Serving du modèle churn »)
+#        Jaeger          http://localhost:16686  (traces OpenTelemetry de l'API, service churn-api)
+# =============================================================================
+x-ml-env: &ml-env
+  MLFLOW_TRACKING_URI: http://mlflow:5000
+  FE_DATA_DIR: /opt/data/fe
+  FEAST_REPO: /workspace/ml/feature_repo
+  PYTHONPATH: /workspace/ml
+  FEAST_USAGE: "False"
+
+services:
+  # ---------------------------------------------------------------- Stockage objet S3 (remplace MinIO, archivé)
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.22
+    command: >
+      server -s3 -s3.config=/etc/seaweedfs/s3.json -dir=/data -ip=seaweedfs -ip.bind=0.0.0.0
+      -master.volumeSizeLimitMB=1024
+    volumes:
+      - ./ml/config/seaweedfs/s3.json:/etc/seaweedfs/s3.json:ro
+      - seaweed-data:/data
+    ports:
+      - "${SEAWEED_S3_PORT:-8333}:8333"   # API S3
+      - "${SEAWEED_UI_PORT:-9333}:9333"   # UI du master
+
+  # ---------------------------------------------------------------- Serveur de suivi MLflow + registry
+  mlflow:
+    build: ./ml/docker
+    image: de-lab/ml:1
+    pull_policy: build
+    depends_on:
+      postgres:
+        condition: service_healthy
+      seaweedfs:
+        condition: service_started
+    environment:
+      MLFLOW_S3_ENDPOINT_URL: http://seaweedfs:8333
+      AWS_ACCESS_KEY_ID: mlflow-access
+      AWS_SECRET_ACCESS_KEY: mlflow-secret-a-changer
+      AWS_DEFAULT_REGION: us-east-1
+    command:
+      - sh
+      - -c
+      - |
+        python /workspace/ml/scripts/init_mlflow.py &&
+        exec mlflow server --host 0.0.0.0 --port 5000 \
+          --backend-store-uri postgresql+psycopg2://mlflow:mlflow@postgres:5432/mlflow \
+          --artifacts-destination s3://mlflow \
+          --allowed-hosts "mlflow,mlflow:*,localhost,localhost:*,127.0.0.1:*" \
+          --expose-prometheus /tmp/mlflow-metrics
+    volumes:
+      - ./ml:/workspace/ml:ro
+    ports: ["${MLFLOW_PORT:-5050}:5000"]
+
+  # ---------------------------------------------------------------- Poste de travail des étudiants
+  jupyter:
+    image: de-lab/ml:1
+    pull_policy: never
+    depends_on: [mlflow]
+    environment: *ml-env
+    command: >
+      jupyter lab --ip=0.0.0.0 --port=8888 --no-browser
+      --ServerApp.token='' --ServerApp.password='' --ServerApp.root_dir=/workspace
+    volumes:
+      - ./ml:/workspace/ml
+      - ./data:/opt/data
+    ports: ["${JUPYTER_PORT:-8888}:8888"]
+
+  # ---------------------------------------------------------------- API de prédiction (démo serving)
+  churn-api:
+    image: de-lab/ml:1
+    pull_policy: never
+    depends_on: [mlflow, jaeger]
+    command: uvicorn app:app --app-dir /workspace/ml/serving --host 0.0.0.0 --port 8000
+    environment:
+      <<: *ml-env
+      OTEL_SERVICE_NAME: churn-api
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318      # OTLP/HTTP ; "" désactive l'export
+      OTEL_TRACES_SAMPLER: parentbased_always_on           # démo : 100 % des requêtes tracées
+      CHAOS_FEAST_LATENCY_MS: ${CHAOS_FEAST_LATENCY_MS:-0} # démo « prédiction lente » (jour 2)
+    volumes:
+      - ./ml:/workspace/ml:ro
+      - ./data:/opt/data
+    ports: ["${CHURN_API_PORT:-8001}:8000"]
+
+  # ---------------------------------------------------------------- Grafana : + source Jaeger (module 2 seulement)
+  # Même cible que dans docker-compose.yml : Compose remplace ce montage par celui-ci.
+  grafana:
+    volumes:
+      - ./ml/config/grafana/provisioning:/etc/grafana/provisioning:ro
+
+  # ---------------------------------------------------------------- Traces OpenTelemetry (Jaeger v2, mémoire)
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0
+    mem_limit: 384m            # stockage en mémoire : les traces disparaissent au redémarrage (démo)
+    ports:
+      - "${JAEGER_UI_PORT:-16686}:16686"          # interface Jaeger
+      # 4317 (gRPC) et 4318 (HTTP) restent internes au réseau Docker : l'API y exporte en OTLP
+
+volumes:
+  seaweed-data:

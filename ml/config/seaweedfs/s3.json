@@ -1,0 +1,9 @@
+{
+  "identities": [
+    {
+      "name": "mlflow",
+      "credentials": [{ "accessKey": "mlflow-access", "secretKey": "mlflow-secret-a-changer" }],
+      "actions": ["Admin", "Read", "List", "Tagging", "Write"]
+    }
+  ]
+}

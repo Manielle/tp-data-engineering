@@ -1,0 +1,10 @@
+# Traces OpenTelemetry de l'API churn (module Feature engineering, Jaeger démarré avec docker-compose.ml.yml).
+# Utilisé à la place de config/grafana/provisioning quand docker-compose.ml.yml est chargé (même cible de montage).
+apiVersion: 1
+datasources:
+  - name: Jaeger
+    uid: jaeger
+    type: jaeger
+    access: proxy
+    url: http://jaeger:16686
+    editable: false

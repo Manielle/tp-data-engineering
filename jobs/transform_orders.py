@@ -232,8 +232,19 @@ def main():
         v = value.lower()
         return float(v[:-1]) * 1024 if v.endswith("g") else float(v.rstrip("m"))
 
+    # ---- FinOps (brief C, version Glécia) : coût du job en ressources RÉSERVÉES
+    cores_max = int(sconf.get("spark.cores.max", "0"))
+    executor_cores = int(sconf.get("spark.executor.cores", "1"))
+    n_executors = max(1, cores_max // max(1, executor_cores))
+    core_seconds = cores_max * duration                                                    # cœurs × secondes
+    memory_gb_seconds = n_executors * mb(sconf.get("spark.executor.memory", "1g")) / 1024 * duration
+
     metric_profile = f"finops_{a.profile}" if a.finops_report else a.profile
     push(metric_profile, {
+        "core_seconds": core_seconds,
+        "memory_gb_seconds": memory_gb_seconds,
+        "rows_per_core_second": rows_valid / core_seconds if core_seconds else 0,
+        "executors": n_executors,
         "duration_seconds": duration,
         "rows_read": rows_read,
         "rows_valid": rows_valid,
