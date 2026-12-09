@@ -1,0 +1,10 @@
+apiVersion: 1
+contactPoints:
+  - orgId: 1
+    name: DSI FinOps (démo)
+    receivers:
+      - uid: shopflow-finops-demo-email
+        type: email
+        settings:
+          addresses: dsi-finops@example.invalid
+        disableResolveMessage: true
