@@ -1,0 +1,13 @@
+groups:
+  - name: shopflow-finops
+    rules:
+      - alert: ShopflowFinOpsGainInsuffisant
+        expr: shopflow_finops_reduction_percent{job="shopflow_finops"} < 30
+        for: 5m
+        labels:
+          severity: warning
+          team: dsi-finops
+        annotations:
+          summary: "Le benchmark ShopFlow est sous la cible de 30 %"
+          description: "Gain du dernier benchmark valide : {{ $value | printf \"%.1f\" }} %. Examiner les cœurs-secondes et le volume traité en heures ouvrées."
+          contact: "dsi-finops@example.invalid"
